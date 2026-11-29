@@ -1,13 +1,15 @@
-# 판자 격파 허브 v2 인계 메모
+# 판자 격파 허브 v2.1 인계 메모
 
 ## 요청
 "한국 판자 격파하기" (PlaceId 117602209759115) 허브를 처음부터 다시, 기능과 서버 빈틈 최대한.
 이전 v1 소스는 기기, 깃헙 어디에도 없어서 새로 작성.
 
 ## 파일
-- `PlankHub.lua` (기기에는 `PlankHub2.lua`, 65,584바이트, 해시 1813680523 일치 확인)
+- `PlankHub.lua` (기기에는 `PlankHub2.lua`, 75,753바이트, 해시 2484054952 일치 확인)
+- 기기 `autoexec/PlankHub2_autoexec.lua`: 게임 켤 때 자동 실행
 - 기기 설정 `PlankHub2_settings.json`, 로그 `PlankHub2_log.txt`
-- 실행: `loadstring(readfile("PlankHub2.lua"))()`
+- 실행: `loadstring(readfile("PlankHub2.lua"))()` 또는
+  `loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/main/PlankHub/PlankHub.lua"))()`
 
 ## 실측 (PlaceVersion 682, 2026-11-30)
 - CrashObjectBroken(model): 히트 불필요, 플레이어당 약 1초 1회 (0.3초 간격 5회 중 2회), World 속성 무관, Main 5스터드 앞 인정
@@ -25,6 +27,13 @@
 - 능력 강화 Try 원격 인정, 미스터리 상자 근접 프롬프트로 열림
 - 재능석 구매: 하루 50개, 개당 돈의 1% -> 하루 첫 구매 때 돈 약 40% 소모
 
+## v2.1 추가 (실측)
+- 퍼즐섬: 거울(LightBeam 전수 탐색), 소코반(Sokoban 모듈 BFS), 기억(MemoryStart 후 서버가 준 순서 그대로 Solve), 사라지는 다리(Checkpoint -> 발판 -> Goal 터치), 성소 제단까지 전부 클리어. 해당 방 근처에서만 인정
+- 경험치 강화 보호막: 5단계부터 보호막 사서 시도. 45초에 5 -> 8단계, 다시 40초에 9단계
+- 토템 재설치: 지면 위 1.5초 대기 후 Place -> "Placed", 판자 옆 3.4스터드
+- 경험치 초당 5.4e9 (v2 때 1.7e9, 토템 x2 + 강화)
+- 숙련도 별 파밍 (기본 꺼짐: 토템 범위를 벗어남), 깃헙 업데이트 버튼, 서버 이동 버튼 (게임 안 미확인)
+
 ## 구현했지만 실측 못 함
 - 대왕 판자 (Join -> Hit), 유성 (2세계 프롬프트 -> Hit), 격파 대회/팀 대결 판자 (프롬프트 세션 + 1.3초)
 - 우주 상인 구매 (요청 5회 보냄, 실제 구매 여부 미확인)
@@ -32,7 +41,6 @@
 - 비행/노클립/무한 점프/렌더링 끄기는 게임 안에서 눌러보지 않음
 
 ## 미구현
-- 퍼즐섬 봉인 4개 (거울/소코반은 Puzzle.LightBeam, Puzzle.Sokoban 모듈로 해를 구해 Solve 전송하면 될 가능성), 성소 제단
 - 전설의 섬 (보상 능력 Dragon 경험치 25배라 현재 Apex 6790배보다 낮음)
 - 도장(Dojo)
 
