@@ -6,6 +6,18 @@
       Lobby place 101906032112547 (placeVersion 152)
       Run place   74507545904779  (placeVersion 190)
       Knit 1.4.6 services at ReplicatedStorage.Packages._Index["sleitnick_knit@1.4.6"].knit.Services
+
+    Tool swing protocol (measured from client Pickaxe/Sword/CustomTool/ToolController, run place v190):
+      ToolService.RE.Update:FireServer({ "BeginSwing", ActiveTool.Tool, guid })
+      pickaxe: ToolService.RE.Update:FireServer({ "Swing", { ore/npc, ... }, guid })
+      sword:   ToolService.RE.Update:FireServer({ "Swing", { npc, ... }, { false, ... }, guid })
+      Server checks (measured with Wooden Pickaxe, Range 14, AttackSpeed 1.5):
+        - one hit per GetPickaxeInterval (0.667 s); extra packets are ignored
+        - ore hit at 14.3 studs from the ore's horizontal surface, ignored at 17.2 and at 513
+        - several ores in one packet are allowed by the client code; server side not measured
+      Sword packet shape is from the decompiled client, not yet replayed in-game.
+    CarryInventoryService.RF.Pickup: server range-checks; works from 3 studs above the item (measured),
+      returns false for items past the layer's FinalWall. Exact max range not measured.
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -22,6 +34,7 @@ local CS = cloneref(game:GetService("CollectionService"))
 local Lighting = cloneref(game:GetService("Lighting"))
 local VirtualUser = cloneref(game:GetService("VirtualUser"))
 local CoreGui = cloneref(game:GetService("CoreGui"))
+local HttpService = cloneref(game:GetService("HttpService"))
 local LP = Players.LocalPlayer
 
 local CONFIG = {
@@ -31,8 +44,10 @@ local CONFIG = {
     KnitServicesPath = { "Packages", "_Index", "sleitnick_knit@1.4.6", "knit", "Services" },
     GroupId = 14469199,          -- UIController group reward check
     FuelStandOffset = 5,         -- studs from FuelTouchPart; drop at 5 refuelled (measured)
-    MineStandOffset = 5,         -- studs from ore centre; swings landed at 5..7 (measured)
+    MineStandOffset = 6,         -- studs from the ore's side (remote hits landed up to ~14 from the side)
     SeatTouchTimeout = 4,
+    SwingSlack = 0.03,           -- added to the measured swing interval so the server cooldown has passed
+    MaxEnemyHealth = 1e7,        -- Mimic_Chest reports ~1e11 HP; anything above this is not a fight target
     HubFile = "DrillHub.lua",
     WindUIUrl = "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
 }
@@ -54,6 +69,9 @@ local S = {
     KillAura = false, AuraRange = 12, AuraHunt = false, HuntRadius = 120,
     AuraWeapon = "Auto", GunRange = 150, GunSightCheck = true,
     AutoDrive = false, AutoSeat = true,
+    MineAura = false, MineAuraRange = 14,
+    MeleeAura = false, MeleeAuraRange = 13,
+    AutoGrab = false, GrabRange = 10,
     -- lobby
     PartySize = 1, Ranked = false, FriendsOnly = true,
     AutoQuests = false, AutoThanksgiving = false,
@@ -116,6 +134,17 @@ local function getController(name)
     local ok, c = pcall(Knit.GetController, name)
     return ok and c or nil
 end
+
+local function requireShared(name)
+    local shared = RS:FindFirstChild("Shared")
+    local m = shared and shared:FindFirstChild(name)
+    if not (m and m:IsA("ModuleScript")) then return nil end
+    local ok, r = pcall(require, m)
+    return ok and type(r) == "table" and r or nil
+end
+local AttackSpeedMod = requireShared("AttackSpeed")
+local ClassResolverMod = requireShared("ClassResolver")
+local DarknessUtilMod = requireShared("DarknessUtil")
 
 local IsRun = workspace:FindFirstChild("Drill") ~= nil
 local IsLobby = (game.PlaceId == CONFIG.LobbyPlaceId) or (not IsRun and workspace:FindFirstChild("Lobby") ~= nil)
@@ -254,6 +283,51 @@ local function swing()
     return false
 end
 
+-- same functions the client tools use (Pickaxe.Swing -> AttackSpeed.GetPickaxeInterval, Sword -> DarknessUtil.GetMeleeAttackInterval)
+local function swingInterval(tool)
+    local as = tonumber(tool:GetAttribute("AttackSpeed")) or 1
+    local passives
+    if ClassResolverMod and ClassResolverMod.ResolvePlayerPassives then
+        local ok, p = pcall(ClassResolverMod.ResolvePlayerPassives, LP, workspace)
+        if ok then passives = p end
+    end
+    local ok, v = false, nil
+    if isPickaxe(tool) then
+        if AttackSpeedMod and AttackSpeedMod.GetPickaxeInterval then ok, v = pcall(AttackSpeedMod.GetPickaxeInterval, as, passives, LP) end
+    elseif DarknessUtilMod and DarknessUtilMod.GetMeleeAttackInterval then
+        ok, v = pcall(DarknessUtilMod.GetMeleeAttackInterval, as, passives, LP)
+    end
+    if ok and finite(v) and v > 0.05 and v < 10 then return v end
+    return as > 0 and math.clamp(1 / as, 0.1, 5) or 1
+end
+
+local ToolUpdateRE = remote("ToolService", "RE", "Update")
+local NextSwingAt = {}
+
+-- one server hit on every target in the list, without the client animation; shared cooldown per tool name
+local function remoteSwing(tool, targets, melee)
+    if not (ToolUpdateRE and tool and #targets > 0) then return false end
+    local at = activeTool()
+    if not (at and at.Tool and at.Tool.Name == tool.Name) then return false end
+    local now = os.clock()
+    if (NextSwingAt[tool.Name] or 0) > now then return false end
+    NextSwingAt[tool.Name] = now + swingInterval(tool) + CONFIG.SwingSlack
+    local id = HttpService:GenerateGUID(false)
+    pcall(ToolUpdateRE.FireServer, ToolUpdateRE, { "BeginSwing", at.Tool, id })
+    if melee then
+        pcall(ToolUpdateRE.FireServer, ToolUpdateRE, { "Swing", targets, table.create(#targets, false), id })
+    else
+        pcall(ToolUpdateRE.FireServer, ToolUpdateRE, { "Swing", targets, id })
+    end
+    return true
+end
+
+-- the Swing call the client would make: remote when available, animated swing otherwise
+local function hit(tool, targets, melee)
+    if ToolUpdateRE then return remoteSwing(tool, targets, melee) end
+    return swing()
+end
+
 ---------------------------------------------------------------- drill
 local function getDrill() return workspace:FindFirstChild("Drill") end
 
@@ -367,6 +441,15 @@ local function needFuel()
     return true, tool, f, m
 end
 
+-- drill at or under the threshold and nothing burnable carried: collect and mine fuel before anything else
+-- (measured: fuel drains about 1 per second at full throttle; at 0 a goblin wave reached the drill)
+local function fuelHungry()
+    if not (S.AutoFuel and IsRun) then return false end
+    local f, m = drillFuel()
+    if not f or f / m * 100 > S.FuelThreshold then return false end
+    return pickFuelTool(math.huge, true) == nil
+end
+
 local function doFuel()
     local need, tool, f0 = needFuel()
     if not need then return false end
@@ -396,16 +479,41 @@ local function enemyList()
     local out = {}
     if not folder then return out end
     for _, m in ipairs(folder:GetChildren()) do
-        if m:IsA("Model") then
+        -- measured in run: VoidCompanion has NpcFaction "FriendlyCompanion", Mimic_Chest has ~1e11 HP
+        if m:IsA("Model") and m:GetAttribute("NpcFaction") ~= "FriendlyCompanion" then
             local h = m:FindFirstChildOfClass("Humanoid")
             local leech = (m:GetAttribute("FuelLeechHealth") or 0) > 0
-            if (h and h.Health > 0) or leech then
+            local sane = not h or (finite(h.MaxHealth) and h.MaxHealth <= CONFIG.MaxEnemyHealth)
+            if sane and ((h and h.Health > 0) or leech) then
                 local p = posOf(m:FindFirstChild("HumanoidRootPart") or m)
-                if p then out[#out + 1] = { model = m, pos = p, hum = h } end
+                if p then out[#out + 1] = { model = m, pos = p, hum = h, leech = leech } end
             end
         end
     end
     return out
+end
+
+-- Sword.HitAtSlashStart only counts a fuel leech while FuelLeechVulnerable == true
+local function meleeHittable(e)
+    if e.leech and not (e.hum and e.hum.Health > 0) then
+        return e.model:GetAttribute("FuelLeechVulnerable") == true
+    end
+    return true
+end
+
+local function meleeTargetsAround(pos, range)
+    local list = {}
+    for _, e in ipairs(enemyList()) do
+        local d = (e.pos - pos).Magnitude
+        if d <= range and meleeHittable(e) then
+            e.dist = d
+            list[#list + 1] = e
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    local models = {}
+    for i, e in ipairs(list) do models[i] = e.model end
+    return models, list[1]
 end
 
 local function nearestEnemy(radius)
@@ -509,7 +617,7 @@ local function pickTarget(radius, needSight)
     local best, bestD
     for _, e in ipairs(enemyList()) do
         local d = (e.pos - r.Position).Magnitude
-        if d <= radius and (not bestD or d < bestD) then
+        if d <= radius and (not bestD or d < bestD) and (needSight or meleeHittable(e)) then
             local ok = true
             if needSight and S.GunSightCheck then
                 local part = enemyAimPart(e.model)
@@ -573,8 +681,13 @@ local function doMelee(weapon, e, dist)
         else
             rr.CFrame = flatLook(rr.Position, p)
         end
-        swing()
-        task.wait(0.1)
+        local _, _, r2 = getChar()
+        if r2 then
+            local models = meleeTargetsAround(r2.Position, S.AuraRange)
+            if #models == 0 then models = { e.model } end
+            hit(weapon, models, true)
+        end
+        task.wait(0.05)
     end
     return true
 end
@@ -628,11 +741,14 @@ local function collectCandidate()
     local folder = workspace:FindFirstChild("Items")
     local _, _, r = getChar()
     if not (folder and r) then return nil end
+    local hungry = fuelHungry()
     local filter = next(S.CollectCategories) ~= nil
     local best, bestD
     for _, it in ipairs(folder:GetChildren()) do
         if it:GetAttribute("ItemDatabaseId") and not (FailedItems[it] and FailedItems[it] > os.clock()) then
-            if not filter or S.CollectCategories[itemCategory(it)] then
+            local wanted
+            if hungry then wanted = itemCategory(it) == "Fuel" else wanted = not filter or S.CollectCategories[itemCategory(it)] end
+            if wanted then
                 local p = posOf(it)
                 if p then
                     local d = (p - r.Position).Magnitude
@@ -646,6 +762,9 @@ end
 
 local InvCache = { t = 0, full = false }
 local function inventoryFull()
+    -- LocalPlayer CarryUsage / CarryCapacity attributes follow pickups live (measured 2 -> 3)
+    local u, c = LP:GetAttribute("CarryUsage"), LP:GetAttribute("CarryCapacity")
+    if finite(u) and finite(c) and c > 0 then return u >= c end
     if os.clock() - InvCache.t < 3 then return InvCache.full end
     InvCache.t = os.clock()
     local ok, inv = invoke("CarryInventoryService", "GetInventory")
@@ -656,7 +775,7 @@ local function inventoryFull()
 end
 
 local function doCollect()
-    if not (S.AutoCollect and IsRun) then return false end
+    if not IsRun or not (S.AutoCollect or fuelHungry()) then return false end
     if inventoryFull() then return false end
     local it = collectCandidate()
     if not it then return false end
@@ -681,51 +800,82 @@ local function oreHealth(o)
     return nil
 end
 
+-- horizontal distance from `pos` to the ore's side; the server range check matched this (14.3 hit, 17.2 miss at Range 14)
+local function oreSurfaceDist(o, pos)
+    local half = math.max(o.Size.X, o.Size.Z) * 0.5
+    local d = (o.Position - pos) * Vector3.new(1, 0, 1)
+    return math.max(0, d.Magnitude - half)
+end
+
+local function oreWanted(o, filter, coalOnly)
+    if not (o:IsA("BasePart") and o:IsDescendantOf(workspace) and o:GetAttribute("OreLoaded")) then return false end
+    local hp = oreHealth(o)
+    if not (hp and hp > 0) then return false end
+    local kind = o:GetAttribute("SessionOreType") or "?"
+    if coalOnly then return kind == "Coal" end
+    return not filter or S.MineTypes[kind] == true
+end
+
+local function oreTargetsAround(pos, range)
+    local filter = next(S.MineTypes) ~= nil
+    local list = {}
+    for _, o in ipairs(CS:GetTagged("Ore")) do
+        if oreWanted(o, filter, false) and oreSurfaceDist(o, pos) <= range then list[#list + 1] = o end
+    end
+    return list
+end
+
 local function nearestOre()
     local _, _, r = getChar()
     if not r then return nil end
     local filter = next(S.MineTypes) ~= nil
+    local coalOnly = fuelHungry()
     local best, bestD
     for _, o in ipairs(CS:GetTagged("Ore")) do
-        if o:IsA("BasePart") and o:IsDescendantOf(workspace) and o:GetAttribute("OreLoaded") then
-            local hp = oreHealth(o)
-            local kind = o:GetAttribute("SessionOreType") or "?"
-            if hp and hp > 0 and (not filter or S.MineTypes[kind]) then
-                local d = (o.Position - r.Position).Magnitude
-                if d <= S.MineRadius and (not bestD or d < bestD) then best, bestD = o, d end
-            end
+        if oreWanted(o, filter, coalOnly) then
+            local d = (o.Position - r.Position).Magnitude
+            if d <= S.MineRadius and (not bestD or d < bestD) then best, bestD = o, d end
         end
     end
     return best
 end
 
+-- measured: remote hits landed from 10 studs off the ore centre and from 6..7 studs off its side
+local function mineStand(ore, from)
+    local half = math.max(ore.Size.X, ore.Size.Z) * 0.5
+    return standPoint(ore.Position, from, half + CONFIG.MineStandOffset, ore.Position.Y + 2)
+end
+
 local function doMine()
-    if not (S.AutoMine and IsRun) then return false end
+    if not IsRun or not (S.AutoMine or fuelHungry()) then return false end
     local ore = nearestOre()
     if not ore then return false end
     local pick = bestTool(isPickaxe)
     if not pick then return false end
     local _, _, r = getChar()
     if not r then return false end
-    local stand = standPoint(ore.Position, r.Position, CONFIG.MineStandOffset, ore.Position.Y + 2)
-    teleport(flatLook(stand, ore.Position))
+    teleport(flatLook(mineStand(ore, r.Position), ore.Position))
     if not equip(pick) then return true end
     local t0 = os.clock()
-    while Hub.Running and S.AutoMine and os.clock() - t0 < 20 do
+    while Hub.Running and (S.AutoMine or fuelHungry()) and os.clock() - t0 < 20 do
         local hp = oreHealth(ore)
         if not ore.Parent or not hp or hp <= 0 then break end
         if needFuel() then break end
         if killWanted() then break end
         local _, _, rr = getChar()
         if not rr then break end
-        if (rr.Position - ore.Position).Magnitude > CONFIG.MineStandOffset + 6 then
-            local sp = standPoint(ore.Position, rr.Position, CONFIG.MineStandOffset, ore.Position.Y + 2)
-            teleport(flatLook(sp, ore.Position))
+        if oreSurfaceDist(ore, rr.Position) > S.MineAuraRange - 1 then
+            teleport(flatLook(mineStand(ore, rr.Position), ore.Position))
         else
             rr.CFrame = flatLook(rr.Position, ore.Position)
         end
-        swing()
-        task.wait(0.1)
+        local _, _, r2 = getChar()
+        if r2 then
+            local list = oreTargetsAround(r2.Position, S.MineAuraRange)
+            if not table.find(list, ore) then table.insert(list, 1, ore) end
+            hit(pick, list, false)
+        end
+        task.wait(0.05)
     end
     return true
 end
@@ -735,6 +885,7 @@ task.spawn(function()
     while Hub.Running do
         local did = false
         if IsRun and getChar() then
+            Hub.Busy = true
             local ok, err = pcall(function()
                 did = doFuel()
                 if not did then did = doKill() end
@@ -745,9 +896,104 @@ task.spawn(function()
                     if d and d:GetAttribute("DriverUserId") == nil then takeSeat() end
                 end
             end)
+            Hub.Busy = false
             if not ok then warn("[DrillHub] worker: " .. tostring(err)) end
         end
         task.wait(did and 0.05 or 0.25)
+    end
+end)
+
+---------------------------------------------------------------- auras (no teleport)
+-- hits whatever is already in reach; swaps tools only while the farm worker is idle
+local AuraEquipRetryAt = 0
+
+local function auraEquip(tool)
+    if isEquipped(tool) then return true end
+    if Hub.Busy or os.clock() < AuraEquipRetryAt then return false end
+    if equip(tool) then return true end
+    AuraEquipRetryAt = os.clock() + 3
+    return false
+end
+
+local function auraTick()
+    local _, h, r = getChar()
+    if not r then return end
+    if S.MeleeAura then
+        local weapon = bestTool(isMelee)
+        if weapon then
+            local models, nearest = meleeTargetsAround(r.Position, S.MeleeAuraRange)
+            if #models > 0 then
+                if auraEquip(weapon) then
+                    -- Sword swing bounds sit in front of the character (MeleeSwingBounds.GetSwingCFrame)
+                    if not (h.Sit or h.SeatPart) then r.CFrame = flatLook(r.Position, nearest.pos) end
+                    remoteSwing(weapon, models, true)
+                end
+                return
+            end
+        end
+    end
+    if S.MineAura then
+        local pick = bestTool(isPickaxe)
+        if pick then
+            local ores = oreTargetsAround(r.Position, S.MineAuraRange)
+            if #ores > 0 and auraEquip(pick) then remoteSwing(pick, ores, false) end
+        end
+    end
+end
+
+task.spawn(function()
+    while Hub.Running do
+        if IsRun and (S.MeleeAura or S.MineAura) and getChar() then
+            local ok, err = pcall(auraTick)
+            if not ok then warn("[DrillHub] aura: " .. tostring(err)) end
+        end
+        task.wait(0.05)
+    end
+end)
+
+---------------------------------------------------------------- auto grab (no teleport)
+local GrabRetryAt = setmetatable({}, { __mode = "k" })
+local GrabInFlight = 0
+
+local function grabTick()
+    if inventoryFull() then return end
+    local folder = workspace:FindFirstChild("Items")
+    local _, _, r = getChar()
+    if not (folder and r) then return end
+    local filter = next(S.CollectCategories) ~= nil
+    local now = os.clock()
+    local list = {}
+    for _, it in ipairs(folder:GetChildren()) do
+        if it:GetAttribute("ItemDatabaseId") and (GrabRetryAt[it] or 0) <= now
+            and (not filter or S.CollectCategories[itemCategory(it)]) then
+            local p = posOf(it)
+            if p then
+                local d = (p - r.Position).Magnitude
+                if d <= S.GrabRange then list[#list + 1] = { it = it, d = d } end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    for i = 1, math.min(#list, 4) do
+        if GrabInFlight >= 4 then break end
+        local it = list[i].it
+        GrabRetryAt[it] = now + 1.5
+        GrabInFlight += 1
+        task.spawn(function()
+            local ok, res = invoke("CarryInventoryService", "Pickup", it)
+            GrabInFlight -= 1
+            if ok and res == true then InvCache.t = 0 else GrabRetryAt[it] = os.clock() + 4 end
+        end)
+    end
+end
+
+task.spawn(function()
+    while Hub.Running do
+        if IsRun and S.AutoGrab and getChar() then
+            local ok, err = pcall(grabTick)
+            if not ok then warn("[DrillHub] grab: " .. tostring(err)) end
+        end
+        task.wait(0.2)
     end
 end)
 
@@ -1256,7 +1502,7 @@ local InfoPara = FarmTab:Paragraph({ Title = "드릴 상태", Desc = IsRun and "
 FarmTab:Section({ Title = "연료와 운전" })
 FarmTab:Toggle({
     Title = "자동 연료 보충",
-    Desc = "연료가 기준 아래면 석탄, 가스통을 용광로에 넣습니다. 스택이 통째로 들어가서 빈 공간에 맞는 스택을 고르고, 25% 미만이면 가장 작은 스택을 넣습니다.",
+    Desc = "연료가 기준 아래면 석탄, 가스통을 용광로에 넣습니다. 태울 게 없으면 연료 아이템 수집과 석탄 채굴을 다른 작업보다 먼저 합니다 (연료 0이면 고블린 웨이브가 옵니다).",
     Value = S.AutoFuel,
     Callback = function(v) S.AutoFuel = v end,
 })
@@ -1383,6 +1629,47 @@ FarmTab:Slider({
     Step = 10,
     Value = { Min = 20, Max = 600, Default = S.HuntRadius },
     Callback = function(v) S.HuntRadius = tonumber(v) or S.HuntRadius end,
+})
+
+FarmTab:Section({ Title = "아우라 (순간이동 없음, 리모트 직접 전송)" })
+FarmTab:Toggle({
+    Title = "마이너 아우라",
+    Desc = "사거리 안의 광석 전부를 한 번의 스윙 패킷으로 캡니다. 서버 쿨다운(나무 곡괭이 0.667초)마다 1회. 곡괭이를 자동으로 듭니다.",
+    Value = S.MineAura,
+    Callback = function(v) S.MineAura = v end,
+})
+FarmTab:Slider({
+    Title = "마이너 아우라 사거리 (광석 옆면 기준)",
+    Desc = "곡괭이 Range 14에서 14.3은 맞고 17.2는 무시됨 (측정)",
+    Step = 1,
+    Value = { Min = 8, Max = 20, Default = S.MineAuraRange },
+    Callback = function(v) S.MineAuraRange = tonumber(v) or S.MineAuraRange end,
+})
+FarmTab:Toggle({
+    Title = "근접 킬 아우라",
+    Desc = "사거리 안의 적 전부를 검 스윙 패킷으로 칩니다. 아군 동료와 미믹은 제외. 앉아 있지 않으면 가장 가까운 적을 바라봅니다.",
+    Value = S.MeleeAura,
+    Callback = function(v) S.MeleeAura = v end,
+})
+FarmTab:Slider({
+    Title = "근접 킬 아우라 사거리",
+    Desc = "나무 검 Range 13. 서버 허용치는 아직 측정 안 됨",
+    Step = 1,
+    Value = { Min = 4, Max = 25, Default = S.MeleeAuraRange },
+    Callback = function(v) S.MeleeAuraRange = tonumber(v) or S.MeleeAuraRange end,
+})
+FarmTab:Toggle({
+    Title = "오토 그랩",
+    Desc = "반경 안 아이템을 순간이동 없이 계속 줍기 요청합니다. 수집 카테고리 필터를 같이 씁니다. 층의 최종 벽 너머 아이템은 서버가 거부합니다.",
+    Value = S.AutoGrab,
+    Callback = function(v) S.AutoGrab = v end,
+})
+FarmTab:Slider({
+    Title = "오토 그랩 반경",
+    Desc = "3스터드에서 성공 확인. 서버 최대 거리는 미측정이라 기본 10",
+    Step = 1,
+    Value = { Min = 3, Max = 40, Default = S.GrabRange },
+    Callback = function(v) S.GrabRange = tonumber(v) or S.GrabRange end,
 })
 
 ------------------------------------------------ tab: teleport
