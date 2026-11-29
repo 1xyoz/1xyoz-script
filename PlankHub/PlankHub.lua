@@ -1,4 +1,4 @@
--- 판자 격파 허브 v2 (로블록스 "한국 판자 격파하기")
+-- 판자 격파 허브 v2.1 (로블록스 "한국 판자 격파하기")
 -- 측정 환경: PlaceId 117602209759115, PlaceVersion 682, Delta 1.0.747, 2026-11-30
 -- 서버 규칙 (이번 세션 실측):
 --   CrashObjectBroken(model): 히트 없이 즉시 보상, 플레이어당 약 1초 1회 (0.3초 간격 5회 중 2회 인정),
@@ -29,7 +29,22 @@ local GAME = {
 	FILE_MAIN = "PlankHub2.lua",
 	FILE_SETTINGS = "PlankHub2_settings.json",
 	FILE_LOG = "PlankHub2_log.txt",
+	URL_MAIN = "https://raw.githubusercontent.com/1xyoz/1xyoz-script/main/PlankHub/PlankHub.lua",
 }
+local AUTOEXEC_SRC = [[-- 판자 격파 허브 자동 실행 (PlankHub2)
+if game.PlaceId ~= 117602209759115 then return end
+task.spawn(function()
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	task.wait(6)
+	if getgenv().PlankHub and getgenv().PlankHub.Running then return end
+	local src = isfile("PlankHub2.lua") and readfile("PlankHub2.lua")
+	if not src then
+		local ok, r = pcall(game.HttpGet, game, "https://raw.githubusercontent.com/1xyoz/1xyoz-script/main/PlankHub/PlankHub.lua")
+		if ok then src = r writefile("PlankHub2.lua", r) end
+	end
+	if src then loadstring(src)() end
+end)
+]]
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -74,6 +89,8 @@ local Cfg = {
 	WalkSpeed = req(C.WalkSpeedConfig),
 	Level = req(C.LevelConfig),
 	Belt = req(C.BeltConfig),
+	Mastery = req(C.MasteryConfig),
+	Puzzle = req(C.PuzzleConfig),
 }
 for k, v in pairs(Cfg) do
 	if not v then warn("[판자 허브] 설정 모듈 로드 실패: " .. k) end
@@ -132,6 +149,7 @@ local Defaults = {
 	AutoAbilityBuy = true, AutoPoomsae = true, AutoWalkSpeedBuy = true, AutoSkyShop = true,
 	AutoTotem = true, AutoBuyTotem = true, StoneReserve = 10,
 	AutoStoneBuy = true, AutoTalent = false, TalentTarget = "CosmicWill",
+	MasteryFarm = false, MasteryCap = 300, AutoShield = true, AutoPuzzle = true,
 	AutoAura = false,
 	AntiAfk = true, AutoReexec = true, AutoRejoin = false,
 	SpeedOn = false, Speed = 60, JumpOn = false, Jump = 80, Noclip = false, InfJump = false, Fly = false, FlySpeed = 80,
@@ -292,8 +310,33 @@ end
 -----------------------------------------------------------------------
 local CO = workspace:WaitForChild("CrashObjects", 30)
 local nextBreak = 0
-local function bestPlankName()
+-- 숙련도: 판자마다 50/300/1500번 격파에 별 1개, 별 1개당 돈 +1%, 별 수 마일스톤에 재능석
+-- 훈련 경험치는 격파 대상과 무관하니 다음 별이 가장 가까운 판자를 깬다 (같은 세계 우선)
+local function masteryTarget()
+	if not Cfg.Mastery then return nil end
+	local M = D(Cfg.Mastery.DATA_KEY, {})
+	local lvl = D("Level", 1)
+	local w = LP:GetAttribute("World") or 1
+	local best, bestScore
+	for name, o in pairs(Cfg.Crash.Objects) do
+		if o.RequiredLevel <= lvl and CO:FindFirstChild(name) then
+			local n = M[name] or 0
+			local nxt = Cfg.Mastery.GetNext(n)
+			if nxt and nxt <= S.MasteryCap then
+				local score = (nxt - n) + (((o.World or 1) ~= w) and 1e6 or 0)
+				if not bestScore or score < bestScore then best, bestScore = name, score end
+			end
+		end
+	end
+	return best
+end
+
+local function bestPlankName(ignoreMastery)
 	if S.BreakTarget ~= "auto" and Cfg.Crash.Objects[S.BreakTarget] then return S.BreakTarget end
+	if S.MasteryFarm and not ignoreMastery then
+		local m = masteryTarget()
+		if m then return m end
+	end
 	local lvl = D("Level", 1)
 	local best, bestR
 	for name, o in pairs(Cfg.Crash.Objects) do
@@ -794,6 +837,130 @@ end, function()
 	log(("퍼즐섬 상자 %d개 시도, 남은 상자 %d"):format(n, #puzzleChestsLeft()))
 end)
 
+-- 11-2. 퍼즐섬 봉인 4개 + 성소 (실측: 거울/소코반은 게임 모듈로 해를 구해 전송, 기억은 서버가 준 순서 그대로,
+-- 사라지는 다리는 Checkpoint -> 발판 -> Goal 터치. 전부 해당 방 근처에서만 인정)
+local function solveMirror()
+	local LB = req(Mods.Puzzle.LightBeam)
+	if not (LB and Cfg.Puzzle and Cfg.Puzzle.Mirror) then return nil end
+	local out = {}
+	for si, st in ipairs(Cfg.Puzzle.Mirror.Stages) do
+		local n = #st.Mirrors
+		if n > 16 then return nil end
+		for mask = 0, 2 ^ n - 1 do
+			local shapes = {}
+			for i = 1, n do shapes[i] = bit32.extract(mask, i - 1) == 1 and "/" or "\\" end
+			if LB.IsSolved(st, shapes) then out[si] = shapes break end
+		end
+		if not out[si] then return nil end
+	end
+	return out
+end
+local function solveSokoban()
+	local SK = req(Mods.Puzzle.Sokoban)
+	if not (SK and Cfg.Puzzle and Cfg.Puzzle.Sokoban) then return nil end
+	local out = {}
+	for si, st in ipairs(Cfg.Puzzle.Sokoban.Stages) do
+		local map = st.Map or st
+		local P = SK.Parse(map)
+		local function key(boxes) local t = {} for i, b in ipairs(boxes) do t[i] = b.X .. "," .. b.Y end return table.concat(t, ";") end
+		local q, head = { { table.clone(P.Boxes), {} } }, 1
+		local seen = { [key(P.Boxes)] = true }
+		while head <= #q and head < 100000 do
+			local boxes, path = q[head][1], q[head][2]
+			head += 1
+			if SK.IsSolved(P, boxes) then out[si] = path break end
+			for bi = 1, #boxes do
+				for d, v in pairs(SK.DIRS) do
+					local behind, front = boxes[bi] - v, boxes[bi] + v
+					local ok = P.Floors[SK.Key(behind)] and P.Floors[SK.Key(front)]
+					if ok then for _, b in ipairs(boxes) do if b == behind or b == front then ok = false break end end end
+					if ok then
+						local nb = table.clone(boxes)
+						nb[bi] = front
+						local k = key(nb)
+						if not seen[k] then
+							seen[k] = true
+							local np = table.clone(path)
+							table.insert(np, { bi, d })
+							table.insert(q, { nb, np })
+						end
+					end
+				end
+			end
+			if head % 2000 == 0 then task.wait() end
+		end
+		if not out[si] or not SK.Check(map, out[si]) then return nil end
+	end
+	return out
+end
+
+Ev.puzzle = { memory = nil, last = nil }
+onRemote("Puzzle", function(kind, a1)
+	Ev.puzzle.last = kind
+	if kind == "Memory" then Ev.puzzle.memory = a1 end
+	if kind == "Cleared" then log("퍼즐 봉인 해제: " .. tostring(a1)) end
+	if kind == "Final" then log("퍼즐섬 성소 보상 획득") end
+end)
+
+job("퍼즐섬 봉인", 11.5, function()
+	if not S.AutoPuzzle or not Cfg.Puzzle then return false end
+	if os.clock() - (lastRun.puzzleSeal or -1e9) < 600 then return false end
+	return not D(Cfg.Puzzle.DATA_KEY, {}).Done
+end, function()
+	lastRun.puzzleSeal = os.clock()
+	local PI = workspace:FindFirstChild(Cfg.Puzzle.FOLDER_NAME)
+	if not PI then log("퍼즐섬 없음") return end
+	local done = function() return D(Cfg.Puzzle.DATA_KEY, {}) end
+	local function near(inst, up)
+		local p = partOf(inst)
+		if p then tp(p.CFrame * CFrame.new(0, up or 4, 0)) task.wait(0.8) end
+		return p
+	end
+	if not done().Mirror then
+		local sol = solveMirror()
+		if sol and near(pathFind(PI, { "Mirror", "Grid1" })) then fire("Puzzle", "Solve", "Mirror", sol) task.wait(1.5) end
+	end
+	if not done().Sokoban then
+		local sol = solveSokoban()
+		if sol and near(pathFind(PI, { "Sokoban", "Grid1" })) then fire("Puzzle", "Solve", "Sokoban", sol) task.wait(1.5) end
+	end
+	if not done().Memory then
+		local tablet = PI:FindFirstChild("Memory") and PI.Memory:FindFirstChild("Tablet", true)
+		local tp0 = partOf(tablet)
+		if tp0 then
+			tp(tp0.CFrame * CFrame.new(0, 2, 4))
+			task.wait(0.8)
+			Ev.puzzle.memory = nil
+			fire("Puzzle", "MemoryStart", "Memory")
+			local t0 = os.clock()
+			while not Ev.puzzle.memory and os.clock() - t0 < 5 do task.wait(0.1) end
+			if Ev.puzzle.memory then fire("Puzzle", "Solve", "Memory", Ev.puzzle.memory) task.wait(1.5) end
+		end
+	end
+	if not done().Platforms then
+		local pl = PI:FindFirstChild("Platforms")
+		local cp, goal = pl and pl:FindFirstChild("Checkpoint"), pl and pl:FindFirstChild("Goal")
+		if cp and goal then
+			tp(cp.CFrame * CFrame.new(0, 3.5, 0)) task.wait(0.5) touch(cp) task.wait(0.8)
+			local steps = {}
+			for _, d in ipairs(pl:FindFirstChild("Steps") and pl.Steps:GetDescendants() or {}) do
+				if d:IsA("BasePart") then table.insert(steps, d) end
+			end
+			table.sort(steps, function(a, b) return (a.Position - cp.Position).Magnitude < (b.Position - cp.Position).Magnitude end)
+			for _, sp in ipairs(steps) do tp(sp.CFrame * CFrame.new(0, 3.5, 0)) task.wait(0.25) end
+			tp(goal.CFrame * CFrame.new(0, 3.5, 0)) task.wait(0.5) touch(goal) task.wait(2)
+		end
+	end
+	local d = done()
+	if d.Mirror and d.Sokoban and d.Memory and d.Platforms and not d.Done then
+		local altar = pathFind(PI, { "Center", "Altar" })
+		local pr = altar and altar:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if pr then firePromptNear(pr, 5) task.wait(2) end
+	end
+	d = done()
+	log(("퍼즐섬: 거울 %s, 소코반 %s, 기억 %s, 다리 %s, 성소 %s"):format(tostring(d.Mirror == true), tostring(d.Sokoban == true), tostring(d.Memory == true), tostring(d.Platforms == true), tostring(d.Done == true)))
+end)
+
 -- 12. 토템 (구매 + 설치)
 local function myTotemActive()
 	local folder = workspace:FindFirstChild(Cfg.Totem and Cfg.Totem.FOLDER_NAME or "Totems")
@@ -818,7 +985,7 @@ job("토템", 12, function()
 	return S.AutoBuyTotem and D("TalentStones", 0) >= S.StoneReserve + Cfg.Totem.PRICE_STONES
 end, function()
 	lastRun.totem = os.clock()
-	local name = bestPlankName()
+	local name = bestPlankName(true)
 	local model = name and CO:FindFirstChild(name)
 	if not totemTool() and D("Totems", 0) <= 0 then
 		local shop = pathFind(workspace, { Cfg.Totem.SHOPS_FOLDER, "Shop_World" .. myWorld() })
@@ -956,12 +1123,27 @@ local function manage()
 		local ab = D("EquippedAbility", "")
 		if ab ~= "" and Cfg.Ability.Abilities[ab] then
 			local ups = (D("AbilityUpgrades", {}))[ab] or {}
+			-- 5단계부터 실패(하락) 확률이 성공보다 높음 (Chances 실측 설정값).
+			-- 경험치 효과는 보호막을 사서 하락을 막고 10단계까지, 나머지 효과는 위험 구간 전까지만
 			for _, eff in ipairs({ "Exp", "Damage", "CritChance" }) do
 				local lv = ups[eff] or 0
-				if lv < Cfg.AbilityUp.MAX_LEVEL then
+				local ch = Cfg.AbilityUp.Chances[lv + 1]
+				local risky = ch ~= nil and ch.Fail > ch.Success
+				local useShield = risky and eff == "Exp" and S.AutoShield
+				if lv < Cfg.AbilityUp.MAX_LEVEL and (not risky or useShield) then
 					local ok, price = pcall(Cfg.AbilityUp.GetPrice, ab, lv + 1)
 					if ok and type(price) == "number" and cash >= price * S.AbilityUpCashRatio then
-						fire("AbilityUpgrade", "Try", ab, eff)
+						if useShield then
+							if D("UpgradeShieldOn", false) ~= true then fire("AbilityUpgrade", "ShieldToggle", true) end
+							if D("UpgradeShields", 0) < 1 then
+								local okS, sp = pcall(Cfg.AbilityUp.GetShieldPrice, D("Level", 1), cash)
+								if okS and type(sp) == "number" and cash >= sp * 10 then fire("AbilityUpgrade", "BuyShield") end
+							else
+								fire("AbilityUpgrade", "Try", ab, eff)
+							end
+						else
+							fire("AbilityUpgrade", "Try", ab, eff)
+						end
 					end
 					break
 				end
@@ -1187,6 +1369,15 @@ local function queueReexec()
 		pcall(q, ('if isfile("%s") then loadstring(readfile("%s"))() end'):format(GAME.FILE_MAIN, GAME.FILE_MAIN))
 	end
 end
+-- 게임을 켤 때마다 자동 실행되도록 Delta autoexec에 로더 등록 (설정의 "텔레포트 후 자동 재실행"과 같이 켜짐)
+if S.AutoReexec then
+	pcall(function()
+		if not isfile("autoexec/PlankHub2_autoexec.lua") then
+			pcall(makefolder, "autoexec")
+			writefile("autoexec/PlankHub2_autoexec.lua", AUTOEXEC_SRC)
+		end
+	end)
+end
 connect(LP.OnTeleport, function(state)
 	if state == Enum.TeleportState.Started then queueReexec() end
 end)
@@ -1234,7 +1425,7 @@ local Window = new("Frame", {
 local TitleBar = new("Frame", { Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Parent = Window })
 new("TextLabel", {
 	Size = UDim2.new(1, -90, 1, 0), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
-	Text = "판자 격파 허브 v2", TextColor3 = Col.Accent, Font = Enum.Font.GothamBold, TextSize = 15,
+	Text = "판자 격파 허브 v2.1", TextColor3 = Col.Accent, Font = Enum.Font.GothamBold, TextSize = 15,
 	TextXAlignment = Enum.TextXAlignment.Left, Parent = TitleBar,
 })
 local MinBtn = new("TextButton", {
@@ -1435,6 +1626,9 @@ UI.section(tFarm, "무한의 탑 / 등반")
 UI.toggle(tFarm, "무한의 탑 자동 도전", "AutoTower")
 UI.number(tFarm, "탑 도전 간격 (분)", "TowerEveryMin", 1, 120, 5)
 UI.toggle(tFarm, "정상 등반 자동 (하루 보상)", "AutoClimb")
+UI.section(tFarm, "숙련도 별")
+UI.toggle(tFarm, "숙련도 별 파밍 (별 1개당 돈 +1%, 토템 범위 밖이 됨)", "MasteryFarm")
+UI.number(tFarm, "숙련도 목표 (판자당 격파 수)", "MasteryCap", 50, 1500, 250)
 UI.button(tFarm, "무한의 탑 지금 도전", function() lastRun.tower = -1e9 end)
 
 -- 이벤트 탭
@@ -1455,12 +1649,14 @@ UI.toggle(tEvent, "일일 출석 보상", "AutoDaily")
 UI.toggle(tEvent, "NPC 퀘스트 자동 수락/완료", "AutoQuests")
 UI.toggle(tEvent, "별 조각 / 숨은 보물 원격 수집", "AutoCollect")
 UI.toggle(tEvent, "퍼즐섬 보물상자", "AutoPuzzleChests")
+UI.toggle(tEvent, "퍼즐섬 봉인 4개 + 성소 자동 풀이", "AutoPuzzle")
 
 -- 성장 탭
 local tGrow = UI.tab("성장")
 local growLabel = UI.label(tGrow, "")
 UI.toggle(tGrow, "능력 강화 자동 (경험치 -> 격파 힘 -> 크리티컬)", "AutoAbilityUp")
 UI.number(tGrow, "강화: 돈이 가격의 몇 배일 때", "AbilityUpCashRatio", 1, 1000, 5)
+UI.toggle(tGrow, "경험치 강화 5단계부터 보호막 구매 (돈의 1%)", "AutoShield")
 UI.toggle(tGrow, "능력 구매/장착 (경험치 배율 최고)", "AutoAbilityBuy")
 UI.toggle(tGrow, "품새 구매/장착/강화", "AutoPoomsae")
 UI.toggle(tGrow, "이동속도 업그레이드 구매", "AutoWalkSpeedBuy")
@@ -1504,7 +1700,7 @@ UI.button(tTp, "1세계로", function() travel(1) end)
 UI.button(tTp, "2세계로", function() travel(2) end)
 UI.button(tTp, "3세계로", function() travel(3) end)
 local tpTargets = {
-	{ "최고 보상 판자", function() local n = bestPlankName() return n and standAt(CO:FindFirstChild(n)) end },
+	{ "최고 보상 판자", function() local n = bestPlankName(true) return n and standAt(CO:FindFirstChild(n)) end },
 	{ "무한의 탑 입구", function() local p = partOf(pathFind(workspace, { "Tower", "Entrance" })) return p and p.CFrame * CFrame.new(0, 2, 4) end },
 	{ "재능 신전 제단", function() local p = partOf(pathFind(workspace, { "TalentTemple", "Altar" })) return p and p.CFrame * CFrame.new(0, 3, 5) end },
 	{ "오라 기계 (1세계)", function() local p = partOf(pathFind(workspace, { "AuraMachines", "AuraMachine_World1" })) return p and p.CFrame * CFrame.new(0, 3, 6) end },
@@ -1529,6 +1725,35 @@ UI.toggle(tSet, "연결 끊기면 자동 재접속", "AutoRejoin")
 UI.button(tSet, "로그 파일 저장", function()
 	writefile(GAME.FILE_LOG, table.concat(LogLines, "\n"))
 	log("로그 저장: " .. GAME.FILE_LOG)
+end)
+UI.button(tSet, "깃헙 최신본으로 업데이트", function()
+	local ok, src = pcall(game.HttpGet, game, GAME.URL_MAIN .. "?t=" .. tostring(os.time()))
+	if not ok or type(src) ~= "string" or #src < 10000 then log("업데이트 실패: " .. tostring(src):sub(1, 80)) return end
+	local f, err = loadstring(src)
+	if not f then log("업데이트 컴파일 실패: " .. tostring(err)) return end
+	writefile(GAME.FILE_MAIN, src)
+	log(("업데이트 받음 (%d바이트), 다시 시작"):format(#src))
+	task.delay(0.5, f)
+end)
+UI.button(tSet, "자동 실행 등록 (Delta autoexec)", function()
+	local path = "autoexec/PlankHub2_autoexec.lua"
+	pcall(makefolder, "autoexec")
+	writefile(path, AUTOEXEC_SRC)
+	log("자동 실행 등록: " .. path)
+end)
+UI.button(tSet, "서버 이동 (사람 적은 서버)", function()
+	local ok, body = pcall(game.HttpGet, game, ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(GAME.PlaceId))
+	if not ok then log("서버 목록 실패") return end
+	local okJ, data = pcall(HttpService.JSONDecode, HttpService, body)
+	if not okJ or type(data) ~= "table" or type(data.data) ~= "table" then log("서버 목록 해석 실패") return end
+	local pick
+	for _, sv in ipairs(data.data) do
+		if sv.id ~= game.JobId and type(sv.playing) == "number" and sv.playing < (sv.maxPlayers or 0) and sv.playing >= 1 then pick = sv break end
+	end
+	if not pick then log("옮길 서버 없음") return end
+	log(("서버 이동: %d/%d명"):format(pick.playing, pick.maxPlayers))
+	queueReexec()
+	TeleportService:TeleportToPlaceInstance(GAME.PlaceId, pick.id, LP)
 end)
 UI.button(tSet, "허브 끄기", function() Hub.Unload() end)
 UI.label(tSet, ("측정 빌드 %d / 현재 빌드 %d"):format(GAME.MeasuredPlaceVersion, game.PlaceVersion))
