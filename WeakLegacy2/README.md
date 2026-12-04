@@ -12,7 +12,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/ma
 - 범위: 전체(보스 포함) / 일반 몹만, 퀘스트 수동 선택, 무기 선택.
 - 다른 퀘스트(온보딩 등)가 걸려 있으면 퀘스트 없이 레벨 맞는 몹을 잡음. "다른 퀘스트 자동 포기"(기본 꺼짐)를 켜면 포기하고 퀘스트를 받음.
 - 무기 사라지면 리스폰 (레벨업 뒤 Combat 툴이 사라지고 리스폰 때만 다시 지급되는 걸 관찰함).
-- Anti-AFK, 이동 속도 / 뒤 거리 / 높이 / 공격 간격 슬라이더.
+- 이동 방식: TP(기본, 순간이동) / 비행. 비행은 렉백이 나서 TP를 기본으로 함 (383 studs TP 후 3초간 되돌림 없음 확인).
+- Anti-AFK, 비행 속도 / 뒤 거리 / 높이 / 공격 간격 슬라이더.
 
 ## 사용한 게임 경로 (placeVersion 1688에서 측정)
 | 용도 | 경로 |
@@ -26,6 +27,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/ma
 
 ## 상태
 - 확인됨: 몹 데미지, 킬 XP, 레벨업 (Lv 1 → 7), 무기 사라짐 → 리스폰 복구.
-- 미확인: QuestTake 수락 경로(온보딩 퀘스트가 걸려 있어 아직 못 탐), 보스 퀘스트 전투,
+- 온보딩 퀘스트가 걸려 있으면 서버가 QuestTake를 무시하고 QuestQuit도 안 먹음 (측정). 온보딩을 끝내야 퀘스트 수락 가능.
+- 미확인: 온보딩 이후 QuestTake 수락 경로, 보스 퀘스트 전투,
   `Tanjiro` 퀘스트를 `Tanjiro (Water)` 모델로 잡는 매칭(추정).
-- 이동 속도 140 studs/s, 공격 간격 250 ms는 서버 체크 기준으로 보정 안 된 값.
+- 비행 속도 140 studs/s, 공격 간격 250 ms는 서버 체크 기준으로 보정 안 된 값.
