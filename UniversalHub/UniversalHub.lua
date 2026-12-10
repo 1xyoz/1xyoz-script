@@ -35,7 +35,7 @@ local DEFAULTS = {
     MobFilter='', IgnoreFilter='', SkipTalkNpc=true, FarmRange=1500, TargetTimeout=60,
     BehindDist=4, BehindHeight=0, MoveMode='teleport', TweenSpeed=300,
     AttackMethod='툴 + 터치', AttackDelay=0.15, AutoEquip=true, Weapon='',
-    AuraRange=20, AuraTargets=5, OneShotMode='상태 변경',
+    AuraRange=20, AuraTargets=5, OneShotMode='낙하',
     HitboxSize=12, HitboxShow=true, RetreatHP=0, CooldownGC=false,
     BossKeywords='boss,보스', BossHealth=0, HopNoBoss=false, BossWait=30,
     RaidKeywords='raid,레이드,dungeon,던전',
@@ -50,7 +50,7 @@ local BOUNDS = {FarmRange={50,10000}, TargetTimeout={10,300}, BehindDist={0,20},
     HitboxSize={2,60}, RetreatHP={0,90}, BossHealth={0,1e9}, BossWait={5,300},
     LootRange={20,2000}, SellInterval={10,600}}
 local CHOICES = {MoveMode={'teleport','tween'}, AttackMethod={'툴 + 터치','툴 사용','툴 터치','화면 클릭'},
-    OneShotMode={'상태 변경','낙하'}, HopOrder={'빈 서버','사람 많은 서버','무작위'}}
+    OneShotMode={'낙하','상태 변경'}, HopOrder={'빈 서버','사람 많은 서버','무작위'}}
 
 local App = { Alive=true, Connections={}, Logs={}, Seen={}, Config={},
     Ignored=setmetatable({}, {__mode='k'}), LootIgnore=setmetatable({}, {__mode='k'}),
@@ -319,6 +319,7 @@ local function moveTo(cf)
     if not root or not validPos(cf.Position) then return false end
     local dist = (root.Position - cf.Position).Magnitude
     if Config.MoveMode ~= 'tween' or dist < 30 then return rawTeleport(cf) end
+    local wasBusy = App.Busy
     App.Busy = true
     local seconds = dist / Config.TweenSpeed
     local tween = TweenService:Create(root, TweenInfo.new(math.max(0.1, seconds), Enum.EasingStyle.Linear), {CFrame=cf})
@@ -330,7 +331,7 @@ local function moveTo(cf)
         task.wait()
     end
     tween:Cancel()
-    App.Busy = false
+    App.Busy = wasBusy
     return root == rootPart() and (root.Position - cf.Position).Magnitude < 15
 end
 
@@ -405,14 +406,15 @@ local function triggerPrompt(p)
     pcall(p.InputHoldEnd, p)
     return true
 end
--- Runs one interaction at the object, then returns to where the character stood.
-local function visitAndUse(inst, kind)
+-- Runs one interaction at the object, then returns to where the character stood (unless stay).
+local function visitAndUse(inst, kind, stay)
     local root = rootPart()
     if not root then return false end
     local target = kind == 'touch' and inst.Parent or (inst:IsA('Tool') and inst:FindFirstChild('Handle')) or inst.Parent
     local at = position(target)
     if not validPos(at) then return false end
     local origin = root.CFrame
+    local wasBusy = App.Busy
     App.Busy = true
     local lock = App.Lock
     App.Lock = nil
@@ -434,9 +436,9 @@ local function visitAndUse(inst, kind)
             task.wait(0.2)
         end
     end
-    if App.ReturnAfterVisit ~= false then rawTeleport(origin) end
+    if not stay then rawTeleport(origin) end
     App.Lock = lock
-    App.Busy = false
+    App.Busy = wasBusy
     return ok
 end
 local function interactableText(v)
@@ -559,11 +561,15 @@ local function ownsPart(p)
     return ok and age == 0 and not p.Anchored
 end
 -- Works only on mobs whose physics this client simulates (network owner); otherwise a no-op.
+-- 낙하: the owner's position replicates, the server deletes parts below FallenPartsDestroyHeight.
+-- 상태 변경: Dead state on an owned humanoid; Health is never written locally, so a mob the
+-- server keeps alive still shows its real health and stays targetable.
+local OneShotTried = setmetatable({}, {__mode='k'})
 local function oneShot(m, h, r)
-    if not ownsPart(r) then return false end
+    if (OneShotTried[m] or 0) > os.clock() or not ownsPart(r) then return false end
+    OneShotTried[m] = os.clock() + 2
     if Config.OneShotMode == '상태 변경' then
         pcall(function() h:ChangeState(Enum.HumanoidStateType.Dead) end)
-        pcall(function() h.Health = 0 end)
     else
         pcall(function()
             r.CFrame = CFrame.new(r.Position.X, workspace.FallenPartsDestroyHeight - 50, r.Position.Z)
@@ -718,11 +724,9 @@ local function doSell()
     end
     status('자동 판매', interactableText(entry.inst))
     local before = visibleButtons()
-    App.ReturnAfterVisit = false
     local root = rootPart()
     local origin = root and root.CFrame
-    local ok = visitAndUse(entry.inst, entry.kind)
-    App.ReturnAfterVisit = nil
+    local ok = visitAndUse(entry.inst, entry.kind, true)
     local clicked = 0
     if ok then
         local deadline = os.clock() + 3
@@ -758,9 +762,7 @@ local function enterRaid()
             log('레이드 입장 시도: ' .. interactableText(e.inst):sub(1, 80))
             if Config.HopResume then queueResume() end
             local before = visibleButtons()
-            App.ReturnAfterVisit = false
-            local ok = visitAndUse(e.inst, e.kind)
-            App.ReturnAfterVisit = nil
+            local ok = visitAndUse(e.inst, e.kind, true)
             if ok then
                 App.Stats.Raids = App.Stats.Raids + 1
                 local deadline = os.clock() + 4
