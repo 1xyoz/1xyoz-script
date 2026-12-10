@@ -1,4 +1,4 @@
--- 1xyoz Universal Hub v1.0 | 게임 미지정 범용 | Delta
+-- 1xyoz Universal Hub v1.0.1 | 게임 미지정 범용 | Delta
 -- UI source: 1xyoz/1xyoz-ui main.lua, blob 72f68644cd1963418e011f66cd99323650e404b4.
 -- Game-agnostic: every target is found at runtime (Humanoid models, prompts, touch parts, tools).
 -- No game remote is fired; per-game remotes go in a game-specific hub after inspection.
@@ -1197,16 +1197,70 @@ function App:Destroy()
     if ENV.OneXyozUniversal == self then ENV.OneXyozUniversal = nil end
 end
 
--- BUILD inserts the unmodified 1xyoz UI source in this function.
-local function createLibrary()
+-- Offline fallback: the same UI from 1xyoz/1xyoz-ui, bundled by build.py.
+local function bundledLibrary()
     -- EMBED_UI
 end
-local previousOptions = ENV.OneXyozUIOptions
-ENV.OneXyozUIOptions = {Title='1xyoz | Universal', Version='v1.0', Font=Enum.Font.Code,
-    Background={Motion={Snow=90, Enabled=Config.Motion}}}
+local function createLibrary()
+    local url = 'https://raw.githubusercontent.com/1xyoz/1xyoz-ui/main/main.lua'
+    local previousOptions = ENV.OneXyozUIOptions
+    local previousLibrary = ENV.OneXyozUILibrary
+    ENV.OneXyozUIOptions = {Title='1xyoz | Universal', Version='v1.0.1', Font=Enum.Font.Code,
+        Background={Motion={Snow=90, Enabled=Config.Motion}}}
+    local function valid(lib)
+        return type(lib)=='table' and type(lib.CreateWindow)=='function'
+            and type(lib.SetMotion)=='function' and type(lib.Unload)=='function'
+    end
+    local function discardPartialUI()
+        local partial = ENV.OneXyozUILibrary
+        if partial ~= previousLibrary and type(partial)=='table' and type(partial.Unload)=='function' then
+            pcall(function() partial:Unload() end)
+        end
+    end
+    local ok, result = pcall(function()
+        -- Only fetch in the worker: a late response must never create a second window.
+        local finished, fetched, body = false, false, nil
+        task.spawn(function()
+            fetched, body = pcall(function() return game:HttpGet(url) end)
+            finished = true
+        end)
+        local deadline = os.clock() + 8
+        while not finished and os.clock() < deadline do task.wait(0.05) end
+        local reason = 'UI download timed out'
+        if finished then
+            if fetched and type(body)=='string' and body:find('%S') then
+                local chunk, compileError = loadstring(body, '1xyoz-ui/main.lua')
+                if chunk then
+                    local loaded, lib = pcall(chunk)
+                    if loaded and valid(lib) then
+                        App.UISource = url
+                        return lib
+                    end
+                    reason = loaded and 'UI returned an incompatible library' or tostring(lib)
+                else
+                    reason = tostring(compileError)
+                end
+            else
+                reason = fetched and 'UI download was empty' or tostring(body)
+            end
+        end
+        warn('[Universal UI] ' .. reason .. '; using bundled 1xyoz UI')
+        discardPartialUI()
+        local lib = bundledLibrary()
+        assert(valid(lib), '[Universal UI] Bundled UI returned an incompatible library')
+        App.UISource = 'bundled 1xyoz-ui/main.lua'
+        return lib
+    end)
+    ENV.OneXyozUIOptions = previousOptions
+    if not ok then
+        discardPartialUI()
+        error('[Universal UI] ' .. tostring(result), 0)
+    end
+    return result
+end
 Library = createLibrary()
-ENV.OneXyozUIOptions = previousOptions
 Window = Library:CreateWindow()
+Window:SetVisible(true)
 
 local function bindToggle(group, key, text, extra)
     local t = group:AddToggle(key, {Text=text, Default=Config[key], Risk=extra and extra.Risk, Callback=function(v)
@@ -1470,4 +1524,6 @@ if resuming then
 else
     log('로드 완료 · PlaceId ' .. game.PlaceId)
 end
+log('UI: ' .. App.UISource)
 return App
+

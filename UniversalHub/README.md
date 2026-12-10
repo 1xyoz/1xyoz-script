@@ -1,4 +1,4 @@
-# 1xyoz Universal Hub v1.0
+# 1xyoz Universal Hub v1.0.1
 
 게임을 정하지 않은 범용 허브. 대상은 전부 실행 중에 찾음 (Humanoid 모델, ProximityPrompt, ClickDetector, TouchInterest, 떨어진 Tool).
 게임 전용 리모트는 쓰지 않음. 리모트로만 동작하는 게임은 Delta MCP로 구조를 확인한 뒤 게임 전용 허브로 옮겨야 함.
@@ -8,6 +8,15 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/ma
 ```
 
 처음 실행하면 `1xyoz-universal/UniversalHub.lua`로 설치됨 (서버 호핑, 레이드 이동 후 자동 재실행용). 모든 기능은 꺼진 상태로 열림.
+
+## UI가 안 뜰 때 / 업데이트
+
+위 GitHub 실행 코드를 다시 실행해야 기기에 저장된 파일도 새 버전으로 교체됩니다.
+`loadstring(readfile("1xyoz-universal/UniversalHub.lua"))()`는 기기의 기존 복사본만 실행하며 다운로드하거나 업데이트하지 않습니다.
+
+UI는 `1xyoz/1xyoz-ui`의 `main/main.lua`를 직접 불러옵니다. 다운로드 실패 또는 8초 초과 시 같은 저장소의 내장 UI를 사용합니다.
+시작 오류는 `[Universal startup]` 로그와 알림에 표시되며, 실패한 실행의 연결과 UI는 정리합니다.
+배경 이미지 다운로드는 UI 내부에서 비동기로 진행됩니다.
 
 ## 기능과 동작 방식
 
@@ -31,8 +40,9 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/ma
 
 ## 검증 상태
 
-- 문법: Luau 컴파일러로 확인하지 않음. 블록(function/if/do/end) 균형과 괄호 균형만 스크립트로 확인함.
-- Delta / 실제 게임: 미검증. 작성 시점에 Delta MCP에 연결된 클라이언트가 없었음.
+- 문법: Lua 5.3 파서(`texluac -p`)로 컨트롤러, UI, 생성된 설치본과 로컬 실행본을 확인. Luau 컴파일러 검증은 아님.
+- UI 로딩/시작 실패 처리: `texlua test_startup.lua`로 모의 환경에서 검증.
+- Delta / 실제 게임: 미검증. 수정 시점에 Delta MCP에 연결된 클라이언트가 없었음.
 
 ## 빌드
 
@@ -40,4 +50,6 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/1xyoz/1xyoz-script/ma
 
 ```
 python3 build.py
+texlua test_startup.lua
 ```
+
